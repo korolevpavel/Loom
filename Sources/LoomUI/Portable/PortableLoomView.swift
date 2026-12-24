@@ -306,7 +306,7 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
     public var mediaFollowsScroll = false
     public var liftsContentOverMedia = false
     public var copyAttributedText: LoomAttributedTextCopier?
-    public private(set) var activationEvent: LoomInputEvent?
+    public internal(set) var activationEvent: LoomInputEvent?
     public internal(set) var menuEvent: LoomInputEvent?
     private var tooltips: [LoomHostTooltips.Held] = []
     public var onWindowWillChange: ((LoomViewWindow?) -> Void)?
@@ -607,7 +607,6 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
         return true
     }
 
-    func noteActivation(_ event: LoomInputEvent) { (activationEvent, menuEvent) = (event, event.eventKind == .secondaryDown ? event : nil) }
     public var pressTapEvent: LoomInputEvent? { nil }
 
     public func secretField(_ name: String) -> LoomSecretField { surface.secretField(name) }
