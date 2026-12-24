@@ -351,8 +351,8 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
     public var onHostMagnify: ((LoomInputEvent) -> Bool)?
     public weak var documentTextInput: LoomDocumentTextInput?
     public var firstMouse: ((LoomInputEvent?) -> Bool)?
-    var interactionViews: [String: LoomHostView] = [:]
-    var concealed: Set<String> = []
+    var interactionProxies: [String: LoomInteractionView] = [:]
+    var interactionHidden: Set<String> = []
     var backingHides = LoomBackingHides()
     let scrolling = LoomViewScrolling()
     let paging = LoomViewPaging()
@@ -569,7 +569,7 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
         metrics.measures = layoutEngine.measureCount - measured
         committed = true
         mountMedia()
-        for id in concealed { element(id: id).map { surface.conceal($0, true) } }
+        applyInteractionHidden()
         syncKeyframeMirrors()
         metrics.lastRender = (LoomHostClock.now - laidOut) * 1000
         metrics.liveLayers = mountedLayers.count
@@ -936,10 +936,7 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
     }
 
     public func setInteractionHidden(_ hidden: Bool, id: String) {
-        if hidden { concealed.insert(id) } else { concealed.remove(id) }
-        element(id: id).map { surface.conceal($0, hidden) }
-        dropRenderedText()
-        LoomHostMotion.requestFrame()
+        if hidden { holdInteraction(true, id: id) } else { releaseInteraction(id: id) }
     }
 
     public func invalidateMedia(_ matching: (String) -> Bool) {
