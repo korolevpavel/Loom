@@ -282,8 +282,8 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
     public var onHostSecondaryPointer: ((LoomInputEvent, CGPoint) -> Bool)?
     public var onHostScrollWheel: ((LoomInputEvent) -> Bool)?
     public var onHostMagnify: ((LoomInputEvent) -> Bool)?
-    var interactionViews: [String: LoomHostView] = [:]
-    var concealed: Set<String> = []
+    var interactionProxies: [String: LoomInteractionView] = [:]
+    var interactionHidden: Set<String> = []
     var backingHides = LoomBackingHides()
     let scrolling = LoomViewScrolling()
     var keyframeMirrors: [LoomKeyframeMirror] = []
@@ -460,7 +460,7 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
         committed = true
         mountSlots()
         mountHostedLayers()
-        for id in concealed { element(id: id).map { surface.conceal($0, true) } }
+        applyInteractionHidden()
         syncKeyframeMirrors()
         isUpdating = false
         renderPasses += 1
@@ -713,9 +713,7 @@ public final class LoomView: LoomHostView, LoomRuntimeDelegate, LoomDocumentHost
     }
 
     public func setInteractionHidden(_ hidden: Bool, id: String) {
-        if hidden { concealed.insert(id) } else { concealed.remove(id) }
-        element(id: id).map { surface.conceal($0, hidden) }
-        LoomHostMotion.requestFrame()
+        if hidden { holdInteraction(true, id: id) } else { releaseInteraction(id: id) }
     }
 
     public func invalidateMedia(_ matching: (String) -> Bool) {

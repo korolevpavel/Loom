@@ -30,6 +30,10 @@ final class PortableLoomViewTests: XCTestCase {
         func releasePointerLock() { events.append("release") }
         func scroll(_ event: LoomInputEvent, at point: CGPoint) -> Bool { events.append("scroll \(Int(point.x)) \(Int(point.y))"); return true }
         func magnify(_ event: LoomInputEvent, at point: CGPoint) -> Bool { events.append("magnify \(Int(point.x)) \(Int(point.y))"); return takesPinch }
+        func picture(of element: Element, scale: CGFloat) -> LoomPixelImage? {
+            events.append("picture " + element.style.id)
+            return snapshot(scale: scale)
+        }
         func snapshot(scale: CGFloat) -> LoomPixelImage? { LoomBitmap.image([UInt8](repeating: 0, count: Int(scale) * 4), width: Int(scale), height: 1, bytesPerRow: Int(scale) * 4, space: LoomRasterSpace.sRGB) }
     }
 
@@ -204,6 +208,44 @@ final class PortableLoomViewTests: XCTestCase {
         XCTAssertNil(self.view.interactionView(id: "missing"))
         view.removeFromSuperview()
         XCTAssertNotIdentical(self.view.interactionView(id: "field"), view)
+    }
+
+    func testInteractionSnapshotFollowsTheLatestRequestAndRelease() throws {
+        let proxy = try XCTUnwrap(view.interactionView(id: "field", capturesSnapshot: false) as? LoomInteractionView)
+        XCTAssertNil(proxy.elementSnapshot)
+        XCTAssertTrue(surface.events.isEmpty)
+        XCTAssertIdentical(view.interactionView(id: "field"), proxy)
+        XCTAssertNotNil(proxy.elementSnapshot)
+        view.setInteractionHidden(false, id: "field")
+        XCTAssertNil(proxy.elementSnapshot)
+        XCTAssertEqual(surface.events, ["picture field"])
+    }
+
+    func testAnAnchorMovedToAnotherHostIsNotTakenBack() throws {
+        let proxy = try XCTUnwrap(view.interactionView(id: "field") as? LoomInteractionView)
+        let other = LoomHostView(frame: view.bounds)
+        other.addSubview(proxy)
+        XCTAssertNotIdentical(view.interactionView(id: "field"), proxy)
+        XCTAssertIdentical(proxy.superview, other)
+        XCTAssertNil(proxy.elementSnapshot)
+    }
+
+    func testInteractionDropsAnAnchorWhenItsElementDisappears() throws {
+        let anchor = try XCTUnwrap(view.interactionView(id: "field"))
+        view.update(context: LoomUIContext(theme: .light, localize: { $0 }), document: try LoomCompiler.compile("Rect()"))
+        XCTAssertNil(view.interactionView(id: "field"))
+        XCTAssertNil(anchor.superview)
+    }
+
+    func testAnOffscreenAnchorIsKeptOnlyWhileHeld() throws {
+        let anchor = try XCTUnwrap(view.interactionView(id: "field"))
+        view.setInteractionHidden(true, id: "field")
+        view.frame.size.height = 15
+        XCTAssertNil(view.interactionView(id: "field"))
+        XCTAssertIdentical(anchor.superview, view)
+        view.setInteractionHidden(false, id: "field")
+        XCTAssertNil(anchor.superview)
+        XCTAssertNil(view.interactionView(id: "field"))
     }
 
     func testAForwardedWheelAndAPictureComeFromTheSurface() {
