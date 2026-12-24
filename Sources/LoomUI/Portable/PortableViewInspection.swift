@@ -223,19 +223,16 @@ public extension LoomView {
         return surface.tokenRect(e, token: id)?.offsetBy(dx: origin.x, dy: origin.y)
     }
 
-    func interactionView(id: String, capturesSnapshot: Bool) -> LoomHostView? { interactionView(id: id) }
-
-    func interactionView(id: String) -> LoomHostView? {
+    func interactionView(id: String, capturesSnapshot: Bool) -> LoomHostView? {
         updateIfPending()
-        interactionViews = interactionViews.filter { $0.value.superview === self }
-        guard let element = element(id: id) else { return nil }
-        let view = interactionViews[id] ?? LoomHostView(frame: .zero)
-        view.isEventLess = true
-        view.frame = renderedFrame(element)
-        if view.superview == nil { addSubview(view) }
-        interactionViews[id] = view
-        return view
+        if let proxy = interactionProxies[id], proxy.superview !== self {
+            proxy.detach()
+            interactionProxies[id] = nil
+        }
+        return interactionProxy(id: id, capturesSnapshot: capturesSnapshot)
     }
+
+    func interactionView(id: String) -> LoomHostView? { interactionView(id: id, capturesSnapshot: true) }
 
     internal func takesPointer(_ event: LoomInputEvent) -> Bool {
         let point = convert(event.locationInWindow, from: nil)
@@ -292,6 +289,49 @@ public extension LoomView {
         let taken = handle(name, arguments, directInput: directInput) && !eventPassed
         eventPassed = outer
         return taken
+    }
+}
+
+public final class LoomInteractionView: LoomHostView, LoomInteractionProxy {
+    weak var host: LoomView?
+    var elementId = ""
+    var capturesSnapshot = true
+    public var elementSnapshot: LoomPixelImage? { capturesSnapshot ? host?.snapshot(id: elementId) : nil }
+    var isHeld: Bool { LoomInteractionRules.isHeld(isHidden: isHidden, opacity: Float(alphaValue)) }
+
+    func place(_ frame: CGRect, cornerRadius: CGFloat) {
+        if self.frame != frame { self.frame = frame }
+        if self.cornerRadius != cornerRadius { self.cornerRadius = cornerRadius }
+    }
+
+    func detach() {
+        if superview === host { removeFromSuperview() }
+        host = nil
+    }
+}
+
+extension LoomView: LoomInteractionHost {
+    var interactionRoot: Element { runtime.root }
+    var interactionBounds: CGRect { bounds }
+    func interactionElement(_ id: String) -> Element? { element(id: id) }
+    func interactionFrame(_ element: Element) -> CGRect { renderedFrame(element) }
+    func interactionRadius(_ element: Element) -> CGFloat { (element.renderObject as? SimpleLayer)?.cornerRadius ?? 0 }
+    func interactionDidChange() {
+        dropRenderedText()
+        LoomHostMotion.requestFrame()
+    }
+    func concealElement(_ element: Element, _ hidden: Bool) { surface.conceal(element, hidden) }
+
+    func makeInteractionProxy(_ id: String) -> LoomInteractionView {
+        let proxy = LoomInteractionView(frame: .zero)
+        proxy.host = self
+        proxy.elementId = id
+        proxy.isEventLess = true
+        return proxy
+    }
+
+    func attachInteractionProxy(_ proxy: LoomInteractionView) {
+        if proxy.superview !== self { addSubview(proxy, positioned: .below, relativeTo: nil) }
     }
 }
 #endif
