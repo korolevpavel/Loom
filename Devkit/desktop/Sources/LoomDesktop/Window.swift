@@ -170,13 +170,14 @@ func key(_ kind: UInt32, _ code: UInt32, _ modifiers: UInt32) {
         if Desktop.stage?.offersKey(name, modifiers: modifiers) == true { return }
         let isTyping = Desktop.stage?.takesTyping == true
         if !isTyping || !["a", "c", "x", "z"].contains(name), Desktop.screen?.takesShortcut(name, modifiers: modifiers) == true { return }
-        if modifiers & 14 != 0 || isTyping || (name == "escape" && Desktop.screen?.editing == true), Desktop.stage?.takesKey(name, modifiers: modifiers) == true { return }
+        let windowFirst = modifiers & 14 != 0 || isTyping || (name == "escape" && Desktop.screen?.editing == true)
+        if windowFirst, Desktop.stage?.takesKey(name, modifiers: modifiers) == true { return }
         if Int(code) >= Screen.editKeys.count { return }
         if name == "escape", Desktop.card?.takesEscape(modifiers) == true { return }
         if Desktop.screen?.editing != true {
             if Desktop.screen?.takes(name, modifiers: modifiers) == true { return }
             if name == "escape", Desktop.back?() == true { return }
-            if Desktop.stage?.takesKey(name, modifiers: modifiers) == true { return }
+            if !windowFirst, Desktop.stage?.takesKey(name, modifiers: modifiers) == true { return }
             if name == "enter", Desktop.takesReturn() { return }
         }
         Desktop.screen?.key(name, modifiers: modifiers)
