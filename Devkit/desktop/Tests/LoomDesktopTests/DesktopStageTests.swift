@@ -4527,6 +4527,22 @@ final class DesktopStageTests: XCTestCase {
         XCTAssertEqual(heard, last + 1)
     }
 
+    func testScrollMonitorsHearTheHeldModifiers() throws {
+        let view = LoomView(document: try LoomCompiler.compile("Rect()"), context: context(.standard), frame: CGRect(origin: .zero, size: size), trust: .app)
+        try show(view)
+        window.makeFirstResponder(view)
+        var heard: [LoomModifierFlags] = []
+        let monitor = LoomPortableInput.shared.monitor([.scroll]) {
+            heard.append($0.eventModifiers)
+            return true
+        }
+        defer { monitor.cancel() }
+        scroll(110, 120, 0, -40, false, modifiers: 5)
+        scroll(110, 120, 0, -3, true, modifiers: 2)
+        scroll(110, 120, 0, -2, true, modifiers: 0)
+        XCTAssertEqual(heard, [[.shift, .option], .control, []])
+    }
+
     func testAHostedDocumentLeavesThePointerToItsHost() throws {
         let view = LoomView(document: try LoomCompiler.compile("Rect().frame(width: 40, height: 40)"), context: LoomUIContext(theme: .light, localize: { $0 }), frame: CGRect(x: 100, y: 100, width: 40, height: 40), trust: .app)
         var points: [CGPoint] = [], wheels = 0

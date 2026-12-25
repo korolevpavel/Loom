@@ -1389,9 +1389,10 @@ final class DesktopStage: LoomWindowSystem {
         return LoomPortableInput.shared.offer(event)
     }
 
-    func offersWheel(_ p: CGPoint, dx: Double, dy: Double) -> Bool {
+    func offersWheel(_ p: CGPoint, dx: Double, dy: Double, modifiers: UInt32 = 0) -> Bool {
         guard offersInput else { return false }
         let event = wheel([], p, dx: dx / Screen.wheelLineHeight, dy: dy / Screen.wheelLineHeight)
+        event.eventModifiers = Screen.flags(modifiers)
         event.hasPreciseScrollingDeltas = false
         return LoomPortableInput.shared.offer(event)
     }
@@ -1547,7 +1548,7 @@ final class DesktopStage: LoomWindowSystem {
         }
     }
 
-    func takesScroll(_ p: CGPoint, dx: Double, dy: Double) -> Bool {
+    func takesScroll(_ p: CGPoint, dx: Double, dy: Double, modifiers: UInt32 = 0) -> Bool {
         guard !screen.showsMenu else { return false }
         let began = !scrolling
         scrolling = true
@@ -1556,6 +1557,7 @@ final class DesktopStage: LoomWindowSystem {
         gesture = began ? .began : .changed
         if began { offered = [] }
         let step = wheel(gesture, p, dx: dx, dy: dy)
+        step.eventModifiers = Screen.flags(modifiers)
         self.step = step
         if !began, !window.router.isSwiping, screen.followsWheel(at: p) { return window.announce(step) }
         step.onReach = { [weak self] in self?.note($0) }
@@ -1628,7 +1630,7 @@ final class DesktopStage {
     func offersKey(_: String, modifiers _: UInt32) -> Bool { false }
     func forgetOfferedKey() {}
     func offersKeyUp(_: String) -> Bool { false }
-    func offersWheel(_: CGPoint, dx _: Double, dy _: Double) -> Bool { false }
+    func offersWheel(_: CGPoint, dx _: Double, dy _: Double, modifiers _: UInt32 = 0) -> Bool { false }
     func offersPinch(_: CGPoint, by _: Double, _: Screen.Pinch) -> Bool { false }
     func takesMouse(_: UInt32, _: CGPoint, button _: UInt32, clicks _: UInt32 = 1, modifiers _: UInt32 = 0) -> Bool { false }
     func handling(_: UInt32, _: CGPoint, button _: UInt32, clicks _: UInt32, modifiers _: UInt32, _ body: () -> Void) { body() }
@@ -1642,7 +1644,7 @@ final class DesktopStage {
     func takesPaste() -> Bool { false }
     var takesTyping: Bool { false }
     func yieldTyping(to _: Screen, selected _: String?) {}
-    func takesScroll(_: CGPoint, dx _: Double, dy _: Double) -> Bool { false }
+    func takesScroll(_: CGPoint, dx _: Double, dy _: Double, modifiers _: UInt32 = 0) -> Bool { false }
     func endScroll(_: LoomEventPhase) -> Bool { false }
 }
 #endif
