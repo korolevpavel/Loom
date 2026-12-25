@@ -676,8 +676,8 @@ impl Cache {
         while freed < needed {
             let largest = self
                 .pool
-                .keys()
-                .copied()
+                .iter()
+                .filter_map(|(&page, spares)| (!spares.is_empty()).then_some(page))
                 .filter(|page| is_scratch_page(*page, lengths) && texture_bytes(*page) >= crate::budget::scratch_page_bytes(PAGE / 2))
                 .max_by_key(|page| texture_bytes(*page));
             let Some(page) = largest else { return };
@@ -1477,6 +1477,22 @@ mod tests {
         cache.frame = 3;
         write_source_key(&mut cache.lookup_key, k3.iter().copied(), 1.0, area);
         assert!(cache.lookup_layer_stable());
+    }
+
+    #[test]
+    fn making_way_only_charges_pages_still_in_the_pool() {
+        let mut cache = Cache::default();
+        let full = (PAGE, PAGE);
+        let half = (PAGE, PAGE / 2);
+        cache.return_target(full, None, false);
+        cache.return_target(half, None, false);
+        cache.return_target(half, None, false);
+        assert!(cache.take_target(full, true).is_some());
+        cache.make_way((PAGE / 2, PAGE));
+        assert_eq!(cache.pool_bytes, texture_bytes(half));
+        assert!(cache.take_target(half, true).is_some());
+        assert_eq!(cache.pool_bytes, 0);
+        assert!(cache.take_target(half, true).is_none());
     }
 
     #[test]
