@@ -1,0 +1,131 @@
+name: Check independent Swift preview replies
+
+on:
+  push:
+    branches:
+      - codex/tc-223908-verify-preview
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.repository == 'korolevpavel/Loom' && github.event.repository.visibility == 'public' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Identify the Linux Swift runtime
+        run: |
+          set -euo pipefail
+          test "$(uname -sm)" = "Linux x86_64"
+          swiftc --version
+          python3 --version
+          swift -e 'print("Double(0X8.8)", Double("0X8.8") as Any)'
+      - name: Check out the independent Swift implementation
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 9f55be6c020e6c62442d9d5108457d481fd8d9e2
+          path: reference
+          persist-credentials: false
+          sparse-checkout: |
+            Sources/LoomTools/Portable
+            Sources/LoomUI/Portable
+            rust/tools/proof/preview
+      - name: Check out the current preview commands
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/Loom
+          ref: 0cc0ac9ff38437787419c7d8a23b06e46c7a8b2d
+          path: current
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /rust/tools/proof/preview.py
+            /rust/tools/proof/command_replies.py
+      - name: Compile only the original Swift and check both command streams
+        run: |
+          set -euo pipefail
+          test "$(git -C reference rev-parse HEAD)" = 9f55be6c020e6c62442d9d5108457d481fd8d9e2
+          test "$(git -C current rev-parse HEAD)" = 0cc0ac9ff38437787419c7d8a23b06e46c7a8b2d
+          python3 -B - <<'PY'
+          import base64
+          import collections
+          import hashlib
+          import json
+          import lzma
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          source = Path("reference/rust/tools/proof/preview.py")
+          generator = Path("current/rust/tools/proof/preview.py")
+          seeds = {
+              4622: ("ddf6a932e5f11d023e770f988c9881203daffecef940762b192b475ac1d40d01",
+                     "d61b14f1d8859f7addcfdfe4de4a6f627afbaee2aff8fc055be4ba39f4717d5d"),
+              6692: ("12a1016dc0b4e969256b15cbeff2e09d45746a20c428e607f889e916b069a80f",
+                     "25bd85df029dc6bd80654395c7e51bb572fa75d926a1f3cd9861c0ec6e7f258b"),
+          }
+          counts = dict(DD=3000, V=3000, DV=11, TL=300, RP=1000, AS=1001, SL=3002, SF=3000, EV=3000, SS=3000, SY=3000)
+
+
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+
+          def use_prefix(script, until, action, out, *options):
+              prefix, found, _ = script.read_text().partition(until)
+              if not found or "subprocess.run([\"cargo\"" in prefix and script == source:
+                  raise SystemExit("Unexpected proof entry point")
+              step = script.with_name("independent_preview.py")
+              step.write_text(prefix + "\n" + action + "\n")
+              subprocess.run([sys.executable, "-B", step, out, *options], check=True)
+
+
+          def check(seed, folder, executable):
+              commands_hash, mac_prefix = seeds[seed]
+              use_prefix(generator, "if not args.built:", r'(out / "commands.txt").write_bytes(("\n".join(commands()) + "\n").encode())',
+                         folder, "--seed", str(seed), "--cases", "3000")
+              sheet = folder / "sheet.png"
+              path = str(sheet.resolve()).encode().hex().encode()
+              marker = b"@sheet.png@"
+              data = (folder / "commands.txt").read_bytes()
+              commands = data.split(b"\n")
+              if commands.pop() or data.count(path) != 1 or digest(data.replace(path, marker)) != commands_hash:
+                  raise SystemExit("Command bytes differ from macOS")
+              groups = [line.partition(b" ")[0].decode() for line in commands]
+              if collections.Counter(groups) != counts or groups[-3000:] != ["SY"] * 3000:
+                  raise SystemExit("Unexpected groups or order")
+              swift = subprocess.check_output([executable], input=data)
+              raw = sheet.read_bytes()
+              replies = swift.split(b"\n")
+              if replies.pop() or len(replies) != len(commands) or any(not r.strip() or r in (b"?", b"unknown") for r in replies):
+                  raise SystemExit("Incomplete or unknown Swift replies")
+              index, = [i for i, line in enumerate(commands) if line.startswith(b"AS ") and line.endswith(b" " + path)]
+              if (swift.count(path) != 1 or b"k706e67:s" + path not in replies[index]
+                      or raw != b"png\x00\x01" or not replies[index].endswith(b" " + raw.hex().encode())):
+                  raise SystemExit("Unexpected Swift sheet or output path")
+              symbol = b"\n".join(replies[-3000:]) + b"\n"
+              body = swift.replace(path, marker)
+              prefix = body[:-len(symbol)]
+              if digest(prefix) != mac_prefix:
+                  raise SystemExit("Swift also differs outside SY")
+              packed = lzma.compress(symbol)
+              if len(packed) > 65536:
+                  raise SystemExit("Unexpected symbol output size")
+              summary = dict(commands=commands_hash, count=len(commands), prefix=mac_prefix, png=raw.hex(),
+                             all_replies=digest(body), total_bytes=len(body), symbols=digest(symbol),
+                             compressed=digest(packed), packed_bytes=len(packed))
+              print("T88-SUM", seed, json.dumps(summary, sort_keys=True, separators=(",", ":")))
+              encoded = base64.b64encode(packed).decode()
+              for i in range(0, len(encoded), 144):
+                  print("T88-SY", seed, i // 144, encoded[i:i + 144])
+
+
+          with tempfile.TemporaryDirectory() as work:
+              root = Path(work).resolve()
+              use_prefix(source, '    subprocess.run(["cargo", "build"', "build()", root)
+              for seed in seeds:
+                  check(seed, root / str(seed), root / "swift-preview")
+          PY
