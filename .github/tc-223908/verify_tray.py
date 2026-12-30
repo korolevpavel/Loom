@@ -1,0 +1,402 @@
+import hashlib
+import json
+import math
+import os
+import platform
+import re
+import shutil
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+WORKSPACE = HERE.parents[2]
+BASE = "af35e2bc3c3130ddbb80ca08cdc84c26491418f6"
+CANDIDATE = "670ceebe83650373b73dee5ba56ebd54d7e539ce"
+TELEGRAM = "dea636faba8c6690e3d11bec44cfe4329f64b1c3"
+DESKTOP = "Devkit/desktop"
+HEADER = f"{DESKTOP}/Sources/CLoomHost/include/loom_host.h"
+PORTAL = f"{DESKTOP}/Sources/LinuxPortal/HostStatusBus.swift"
+TESTS = f"{DESKTOP}/Tests/LinuxPortalTests"
+TRAY = "Devkit/gpui/src/desktop/tray.rs"
+ADDED = "Devkit/gpui/src/desktop/tray/menu.rs"
+PATHS = {HEADER, PORTAL, TRAY, ADDED, "Devkit/gpui/src/desktop/window/sway_tests.rs",
+         f"{TESTS}/HostStatusBusTests.swift", f"{TESTS}/HostMainQueueTests.swift"}
+MIGRATED = {
+    "menu_update_prunes_removed_items_and_does_not_reuse_ids",
+    "empty_menu_prunes_all_previous_items",
+    "commands_follow_parents_and_separators_follow_traversal_order",
+    "keeps_original_bytes_for_equivalent_keys_until_removal",
+    "invalid_publication_cannot_prune_names_or_consume_numbers",
+    "menu_callbacks_can_remove_the_next_command_in_a_group",
+}
+SWIFT_KEPT = {
+    "testStaleClosedDoesNotClearNewerSingleton", "testStaleQueuedOperationsDoNotTouchNewerTray",
+    "testTheWindowWakesAfterTheWorkWasQueued", "testAnswersOfThePortalAndOfNotificationsWakeTheWindow",
+    "testTheTrayAndMediaKeysWakeTheWindow",
+}
+SWIFT_AB = {"A": {"testMenuUpdatePrunesRemovedItemsAndDoesNotReuseIDs", "testEmptyMenuPrunesAllPreviousItems"},
+            "B": {"testPublishesNestedMenuAsOneBatch", "testMenuEventsKeepOriginalNames"}}
+SYSTEM = "unix:path=/nonexistent/tray-system"
+CLOCK = time.monotonic()
+phase = "start"
+
+
+def stage(name):
+    global phase
+    phase = name
+    print(f"TRAY step={name} elapsed_s={int(time.monotonic() - CLOCK)}", flush=True)
+
+
+def check(ok):
+    if not ok:
+        raise ValueError()
+
+
+def disk(root, minimum=1500):
+    mib = shutil.disk_usage(root).free >> 20
+    print(f"TRAY free_mib={mib}", flush=True)
+    check(mib > minimum)
+
+
+def error_kind(data):
+    for text, code in [(b"no space left", "disk"), (b"signal: 9", "memory"), (b"killed", "killed"),
+                       (b"no such module", "module"), (b"undefined reference", "link"),
+                       (b"not found", "missing"), (b"could not resolve", "resolution"),
+                       (b"permission denied", "permission"), (b"operation not permitted", "isolation"),
+                       (b"cannot find", "missing"), (b"failed to download", "download"),
+                       (b"failed to fetch", "fetch"), (b"timed out", "timeout")]:
+        if text in data.lower():
+            return code
+    return "command"
+
+
+def run(*args, cwd=None, env=None, limit=120, optional=False, merged=False):
+    outcome = subprocess.run(args, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=limit)
+    if outcome.returncode:
+        data = outcome.stderr + outcome.stdout
+        print(f"TRAY step={phase} exit={outcome.returncode} reason={error_kind(data)}", flush=True)
+        location = re.search(rb"^TRAY_SESSION line=(\d{1,4}) category=(contract|timeout|dbus|child|unexpected)$", data, re.M)
+        if location:
+            print(f"TRAY session_line={int(location[1])} category={location[2].decode()}", flush=True)
+        if not optional:
+            raise RuntimeError()
+        return None
+    return (outcome.stdout + (outcome.stderr if merged else b"")).decode()
+
+
+def digest(file):
+    with file.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def git(repo, *args):
+    return run("git", "-C", WORKSPACE / repo, *args).strip()
+
+
+def memory():
+    found = re.search(r"^MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text(), re.M)
+    return int(found[1]) // 1024
+
+
+def prepare(root):
+    stage("pins")
+    check(platform.machine() == "x86_64" and os.getuid() != 0 and sys.platform == "linux")
+    check(git("base", "rev-parse", "HEAD^") == BASE)
+    check(git("candidate", "rev-parse", "HEAD", "HEAD^").splitlines() == [CANDIDATE, BASE])
+    check(git("telegram", "rev-parse", "HEAD") == TELEGRAM)
+    changes = git("candidate", "diff", "--name-status", BASE, CANDIDATE).splitlines()
+    check(set(changes) == {("A" if path == ADDED else "M") + "\t" + path for path in PATHS})
+    for name in ("base", "candidate", "telegram"):
+        check(not git(name, "status", "--porcelain"))
+    check(git("base", "diff", "--name-only", BASE, "HEAD").splitlines() ==
+          sorted([".github/tc-223908/" + name for name in ("verify_tray.py", "TrayProbe.swift", "tray_session.py")]
+                 + [".github/workflows/tc-223908-verify-linux-tray.yml"]))
+    disk(root, 8500)
+    tg = root / "tg"
+    packages = tg / "packages"
+    templates = "packages/ChatExportUI/Sources/ChatExport/Templates"
+    for folder in ("rust", "packages/PlatformServices", "packages/BoundedInflate", "packages/TelegramRust", templates):
+        shutil.copytree(WORKSPACE / "telegram" / folder, tg / folder, symlinks=True)
+    check(all((tg / templates / name).is_file() for name in ("chatHeader.html", "base.css", "lightbox.js")))
+    loom = packages / "Loom"
+    shutil.copytree(WORKSPACE / "base", loom, symlinks=True, ignore=shutil.ignore_patterns(".git", ".github"))
+    for path in PATHS:
+        file = WORKSPACE / "candidate" / path
+        check(not file.is_symlink() and file.is_file())
+        check(git("candidate", "hash-object", "--no-filters", path) == git("candidate", "rev-parse", "HEAD:" + path))
+    for folder in ("home", "tmp", "cargo", "rustup", "runtime"):
+        (root / folder).mkdir(mode=0o700)
+    env = dict(PATH=os.environ["PATH"], HOME=str(root / "home"), TMPDIR=str(root / "tmp"),
+               RUSTUP_HOME=str(root / "rustup"), CARGO_HOME=str(root / "cargo"), LANG="C.UTF-8",
+               CARGO_TARGET_DIR=str(root / "target"), XDG_RUNTIME_DIR=str(root / "runtime"),
+               GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0",
+               GIT_ALLOW_PROTOCOL="https", CARGO_NET_GIT_FETCH_WITH_CLI="true", CARGO_NET_RETRY="3")
+    stage("dependencies")
+    apt = ["sudo", "-n", "/usr/bin/apt-get", "-q", "-o", "Acquire::Retries=3"]
+    run(*apt, "update", limit=300)
+    run(*apt, "install", "-y", "--no-install-recommends", "libasound2-dev", "libfontconfig-dev",
+        "libwayland-dev", "libx11-xcb-dev", "libxcb1-dev", "libxcb-randr0-dev", "libxcb-xfixes0-dev",
+        "libxkbcommon-dev", "libxkbcommon-x11-dev", "libpulse-dev", "libpipewire-0.3-dev",
+        "libglib2.0-dev", "libgbm-dev", "libdrm-dev", "libegl-dev", "libgl-dev", "zlib1g-dev",
+        "libx11-dev", "libxcomposite-dev", "libxdamage-dev", "libxext-dev", "libxfixes-dev",
+        "libxrandr-dev", "libxtst-dev", "libfreetype-dev", "libclang-18-dev", "nasm", "make",
+        "pkg-config", "dbus-daemon", "python3-dbus", "python3-gi", "gir1.2-glib-2.0", "procps",
+        "lld-18", "clang-18", "cmake", "ninja-build", "time", limit=420)
+    run("pkg-config", "--exists", "alsa", "libpulse", "libpipewire-0.3", "xkbcommon", "xkbcommon-x11",
+        "xcb", "wayland-client", "fontconfig", "glib-2.0", "gbm", "freetype2")
+    run("nasm", "-v")
+    stage("toolchains")
+    gp = loom / "Devkit/gpui"
+    check('channel = "1.100.0"' in (gp / "rust-toolchain.toml").read_text())
+    run("rustup", "toolchain", "install", "1.100.0", "--profile", "minimal", "--no-self-update", env=env, limit=420)
+    tools = Path(run("rustup", "which", "--toolchain", "1.100.0", "rustc", env=env).strip()).parent
+    env["PATH"] = str(tools) + ":" + env["PATH"]
+    swift = re.search(r"Swift version ([0-9.]+)", run("swift", "--version", env=env))[1]
+    check(run("rustc", "--version", env=env).startswith("rustc 1.100.0 "))
+    print(f"TRAY swift={swift} rust=1.100.0 cpu={os.cpu_count()} available_mib={memory()}", flush=True)
+    stage("fetch")
+    manifest = tg / "rust/window/Cargo.toml"
+    run("cargo", "fetch", "--locked", "--target", "x86_64-unknown-linux-gnu", cwd=gp, env=env, limit=750)
+    shutil.copyfile(gp / "Cargo.lock", manifest.with_name("Cargo.lock"))
+    run("cargo", "metadata", "--format-version", "1", "--manifest-path", manifest,
+        "--filter-platform", "host-tuple", cwd=gp, env=env, limit=600)
+    check("a7b4c6af54ec90adb12b8bd61152b46f657b64d5" in manifest.with_name("Cargo.lock").read_text())
+    disk(root, 6500)
+    env.update(CARGO_NET_OFFLINE="true", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="file",
+               DBUS_SYSTEM_BUS_ADDRESS=SYSTEM, GSETTINGS_BACKEND="memory", NO_COLOR="1",
+               LIBCLANG_PATH="/usr/lib/llvm-18/lib", CARGO_PROFILE_RELEASE_DEBUG="0",
+               CARGO_INCREMENTAL="0", RAYON_NUM_THREADS="3")
+    stage("isolate")
+    command = ["sudo", "-n", "/usr/bin/unshare", "--net", "--", "/usr/bin/setpriv",
+               "--reuid", str(os.getuid()), "--regid", str(os.getgid()), "--clear-groups", "--no-new-privs",
+               "--", "/usr/bin/env", "-i", *(f"{k}={v}" for k, v in env.items()),
+               "/usr/bin/python3", "-I", "-B", __file__, str(root), os.readlink("/proc/self/ns/net")]
+    check(subprocess.run(command, cwd=root, stdin=subprocess.DEVNULL).returncode == 0)
+
+
+def rust_checks(text, label):
+    found = re.findall(r"^test desktop::tray::([a-z0-9_:]+) \.\.\. (ok|ignored|FAILED)", text, re.M)
+    passed = {name.split("::")[-1] for name, result in found if result == "ok"}
+    ignored = [name for name, result in found if result == "ignored"]
+    expected = 19 if label == "A" else 25
+    check(ignored == ["tests::serve_a_watcher"] and len(found) == expected + 1 and len(passed) == expected)
+    check(f"test result: ok. {expected} passed; 0 failed; 1 ignored;" in text)
+    return passed
+
+
+def tray_api(header, label):
+    declarations = re.findall(r"^(?:bool|void) (loom_tray_\w+)\(", header, re.M)
+    helpers = re.findall(r"^static inline void (loom_tray_\w+)\(", header, re.M)
+    names = {"loom_tray_" + name for name in ("connect", "publish", "register", "withdraw")}
+    if label == "A":
+        names.update({"loom_tray_command", "loom_tray_separator"})
+    check(sorted(declarations) == sorted(names))
+    check(helpers == ([] if label == "A" else ["loom_tray_publish_menu"]))
+    check(set(re.findall(r"\b(loom_tray_\w+)\(", header)) == names | set(helpers))
+    return names, len(helpers)
+
+
+def rust(root, label, directory, jobs):
+    tg = root / "tg"
+    gp = tg / "packages/Loom/Devkit/gpui"
+    common = ["--release", "--locked", "--offline", "--lib", "-j", str(jobs)]
+    stage(label + "-rust-tests")
+    result = run("cargo", "test", *common, "--features", "capture,runtime-render",
+                 "desktop::tray::", "--", "--test-threads=1", cwd=gp, limit=3800)
+    passed = rust_checks(result, label)
+    print(f"TRAY variant={label} rust_pass={len(passed)} ignored_helper=1", flush=True)
+    disk(root)
+    stage(label + "-rust-window")
+    manifest = tg / "rust/window/Cargo.toml"
+    text = run("cargo", "rustc", *common, "--manifest-path", manifest, "--message-format=json-render-diagnostics",
+               cwd=gp, limit=2400)
+    artifacts = [json.loads(line) for line in text.splitlines() if line.startswith("{")]
+    products = [item for item in artifacts if item.get("reason") == "compiler-artifact"]
+    for path in (gp / "Cargo.toml", manifest):
+        check(any(p["manifest_path"] == str(path) and not p["fresh"] for p in products))
+    files = [Path(f) for p in products if p["manifest_path"] == str(manifest)
+             for f in p["filenames"] if Path(f).name == "libloom_gpui.so"]
+    check(len(files) == 1 and files[0].is_file())
+    library = directory / "libloom_gpui.so"
+    shutil.copyfile(files[0], library)
+    header = (tg / "packages/Loom" / HEADER).read_text()
+    expected, helpers = tray_api(header, label)
+    symbols = set(re.findall(r"\b(loom_tray_\w+)$", run("nm", "-D", "--defined-only", library), re.M))
+    check(symbols == expected)
+    check("not found" not in run("ldd", library))
+    print(f"TRAY variant={label} library_bytes={library.stat().st_size} exports={len(symbols)}"
+          f" prototypes={len(expected)} inline={helpers}", flush=True)
+    return passed
+
+
+def swift_tests(tests, label, main):
+    groups = []
+    expected = []
+    for group in ("HostStatusBusTests", "HostMainQueueTests"):
+        names = re.findall(r"^    func (test\w+)\(\)", (tests / (group + ".swift")).read_text(), re.M)
+        expected += names
+        pairs = ", ".join(f'("{name}", {group}.{name})' for name in names)
+        groups.append("testCase([" + pairs + "])")
+    check(len(expected) == 7 and set(expected) == SWIFT_KEPT | SWIFT_AB[label])
+    main.write_text("import XCTest\nXCTMain([" + ",\n".join(groups) + "])\n")
+    return expected
+
+
+def swift(root, label, directory):
+    packages = root / "tg/packages"
+    loom = packages / "Loom"
+    desktop = loom / DESKTOP
+    tests = loom / TESTS
+    env = dict(os.environ, LOOM_PLATFORM_SERVICES=str(packages / "PlatformServices"),
+               LOOM_HOST_LIBRARY=str(directory), CLANG_MODULE_CACHE_PATH=str(directory / "clang"),
+               SWIFTPM_MODULECACHE_OVERRIDE=str(directory / "clang"))
+    common = ["--build-system", "native", "--scratch-path", directory / "swift", "-c", "release"]
+
+    def invoke(*args, optional=False):
+        return run(*args, cwd=desktop, env=env, limit=1250, optional=optional)
+
+    stage(label + "-portal")
+    targets = json.loads(invoke("swift", "package", "--scratch-path", directory / "swift", "describe", "--type", "json"))
+    check({"LinuxPortal", "LinuxPortalTests"} <= {target["name"] for target in targets["targets"]})
+    flags = ["-j", "2", "-Xswiftc", "-enable-testing"]
+    invoke("swift", "build", *common, "--target", "LinuxPortal", *flags)
+    build = Path(invoke("swift", "build", *common, "--show-bin-path").strip())
+    objects = sorted(build.glob("*.build/**/*.o"))
+    check(any(file.parent.name == "LinuxPortal.build" for file in objects))
+    check(not any("Tests.build" in str(file) for file in objects))
+    stage(label + "-suite-target")
+    suite = invoke("swift", "build", *common, "--target", "LinuxPortalTests", *flags, optional=True)
+    stage(label + "-swift-link")
+    modules = [build / "Modules", build / "CLoomHost.build", loom / "rust/bridge/include",
+               packages / "TelegramRust/Sources/CTelegramRust"]
+    check((modules[0] / "LinuxPortal.swiftmodule").exists())
+    check(all((folder / "module.modulemap").is_file() for folder in modules[1:]))
+    options = ["swiftc", "-swift-version", "5", "-O", "-module-cache-path", directory / "clang"]
+    for folder in modules:
+        options.extend(["-I", folder])
+    options.extend([*objects, "-L", directory, "-lloom_gpui", "-lxcb", "-lxkbcommon", "-lxkbcommon-x11",
+                    "-lasound", "-l_FoundationICU", "-Xlinker", "-rpath", "-Xlinker", directory])
+    main = directory / "main.swift"
+    expected = swift_tests(tests, label, main)
+    executable = directory / "suite"
+    probe = directory / "probe"
+    invoke(*options, "-module-name", "LinuxPortalTests", tests / "HostStatusBusTests.swift",
+           tests / "HostMainQueueTests.swift", main, "-o", executable)
+    invoke(*options, HERE / "TrayProbe.swift", "-o", probe)
+    for program in (executable, probe):
+        linked = invoke("ldd", program)
+        check("not found" not in linked and "libloom_gpui.so => " + str(directory / "libloom_gpui.so") in linked)
+    stage(label + "-swift-tests")
+    output = run("dbus-run-session", "--config-file=" + str(desktop / "Tests/search/session.conf"), "--", executable,
+                 cwd=directory, env=env, limit=90, merged=True)
+    passed = re.findall(r"^Test Case '[^']*\.(test\w+)(?:\(\))?' passed", output, re.M)
+    check(sorted(passed) == sorted(expected) and "Executed 7 tests, with 0 failures" in output)
+    print(f"TRAY variant={label} target={int(suite is not None)} swift_pass={len(passed)}", flush=True)
+    return suite is not None
+
+
+def session(root, label, mode):
+    config = root / "tg/packages/Loom/Devkit/desktop/Tests/search/session.conf"
+    with tempfile.TemporaryDirectory(dir=root / "tmp") as work:
+        env = dict(os.environ, HOME=work, XDG_RUNTIME_DIR=work, TMPDIR=work)
+        result = run("dbus-run-session", "--config-file=" + str(config), "--", "/usr/bin/python3", "-I", "-B",
+                     HERE / "tray_session.py", root / label / "probe", mode, cwd=work, env=env, limit=120)
+    return json.loads(result)
+
+
+def compare(proofs):
+    a, b = proofs
+    check(a == b and re.fullmatch(r"[a-f0-9]{64}", a["proof"]))
+    counts = {key: a[key] for key in ("registered", "updates", "layouts", "callbacks", "rows")}
+    check(counts == dict(registered=3, updates=7, layouts=21, callbacks=279, rows=56))
+    print("TRAY equal=1 " + " ".join(f"{key}={value}" for key, value in counts.items()), flush=True)
+    print(f"TRAY bridge_calls_by_source_A={a['updates'] + a['rows']} bridge_calls_by_source_B={b['updates']}", flush=True)
+
+
+def summarize(by_variant):
+    lines = []
+    for shape, rows in (("small", 3), ("nested", 7), ("wide", 48)):
+        proofs = {report[shape]["proof"] for group in by_variant.values() for report in group}
+        check(len(proofs) == 1 and re.fullmatch(r"[a-f0-9]{64}", next(iter(proofs))))
+        for label in ("A", "B"):
+            runs = [run[shape] for run in by_variant[label]]
+            check(len(runs) == 6 and all(item["rows"] == rows for item in runs))
+            for metric, size in (("local", 50), ("roundtrip", 20)):
+                samples = [run[metric] for run in runs]
+                check(all(len(one) == size for one in samples))
+                flat = sorted(n for one in samples for n in one)
+                check(all(type(n) is int and 0 < n < 120_000_000_000 for n in flat))
+                medians = [int(statistics.median(one)) for one in samples]
+                lines.append(f"TRAY variant={label} shape={shape} metric={metric} samples={len(flat)}"
+                      f" median_ns={int(statistics.median(flat))} p95_ns={flat[math.ceil(0.95 * len(flat)) - 1]}"
+                      f" run_min_ns={min(medians)} run_max_ns={max(medians)}"
+                      f" rows={rows} bridge_calls_by_source={rows + 1 if label == 'A' else 1}")
+    print("\n".join(lines), flush=True)
+
+
+def offline(root, initial):
+    stage("offline")
+    check(os.geteuid() != 0 and os.readlink("/proc/self/ns/net") != initial)
+    check({name for _, name in socket.if_nameindex()} == {"lo"})
+    check(os.environ.get("DBUS_SYSTEM_BUS_ADDRESS") == SYSTEM)
+    check(not any(os.environ.get(name) for name in ("DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")))
+    check(os.environ.get("CARGO_NET_OFFLINE") == "true")
+    check(Path.cwd() == root and root.stat().st_uid == os.getuid())
+    run("/usr/bin/python3", "-I", "-B", "-c", "import dbus.service, gi.repository.GLib")
+    jobs = min(3, len(os.sched_getaffinity(0)), max(1, memory() // 4096))
+    print(f"TRAY cargo_jobs={jobs}", flush=True)
+    loom = root / "tg/packages/Loom"
+    locks = [loom / "Devkit/gpui/Cargo.lock", root / "tg/rust/window/Cargo.lock"]
+    frozen = list(map(digest, locks))
+    groups, suites, binaries = {}, [], {}
+    for label in ("A", "B"):
+        directory = root / label
+        directory.mkdir()
+        if label == "B":
+            stage("switch")
+            for path in sorted(PATHS):
+                target = loom / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                source = WORKSPACE / "candidate" / path
+                shutil.copyfile(source, target)
+                check(digest(source) == digest(target))
+        groups[label] = rust(root, label, directory, jobs)
+        suites.append(swift(root, label, directory))
+        binaries[label] = [digest(directory / name) for name in ("libloom_gpui.so", "probe", "suite")]
+        disk(root)
+        check(list(map(digest, locks)) == frozen)
+    check(groups["B"] == groups["A"] | MIGRATED)
+    check(all(a != b for a, b in zip(binaries["A"], binaries["B"])))
+    proofs = []
+    for label in ("A", "B"):
+        stage(label + "-private-bus")
+        directory = root / label
+        check(binaries[label] == [digest(directory / name) for name in ("libloom_gpui.so", "probe", "suite")])
+        proofs.append(session(root, label, "verify"))
+    compare(proofs)
+    stage("release")
+    samples = {"A": [], "B": []}
+    for label in "ABBA" + "BAAB" + "ABBA":
+        samples[label].append(session(root, label, "measure"))
+    summarize(samples)
+    check(all(suites))
+    stage("complete")
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) == 1:
+            with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as folder:
+                prepare(Path(folder).resolve())
+        else:
+            offline(Path(sys.argv[1]), sys.argv[2])
+    except Exception as error:
+        lines = [frame.lineno for frame in traceback.extract_tb(error.__traceback__) if frame.filename == __file__]
+        print(f"TRAY failed={phase} line={lines[-1] if lines else 0} timeout={int(isinstance(error, subprocess.TimeoutExpired))}", flush=True)
+        sys.exit(1)
