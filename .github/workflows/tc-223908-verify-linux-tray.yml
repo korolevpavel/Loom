@@ -1,0 +1,61 @@
+name: Verify typed Linux tray entries
+
+on:
+  push:
+    branches: [codex/tc-223908-verify-tray-typed]
+    paths: [.github/workflows/tc-223908-verify-linux-tray.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: >-
+      github.repository == 'korolevpavel/Loom' &&
+      github.event.repository.visibility == 'public' &&
+      github.ref == 'refs/heads/codex/tc-223908-verify-tray-typed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check the UTC start window
+        shell: bash
+        run: |
+          now=$(date -u +%F-%H%M)
+          [[ "$now" > 2026-12-30-0837 && "$now" < 2026-12-30-0921 ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: base
+          fetch-depth: 2
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: korolevpavel/Loom
+          ref: 0e2bd6490dd630907e1e9e685b9472fec5ea66fa
+          path: candidate
+          fetch-depth: 3
+          persist-credentials: false
+          submodules: false
+          lfs: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: TelegramMessenger/telegram-macos
+          ref: dea636faba8c6690e3d11bec44cfe4329f64b1c3
+          path: telegram
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          sparse-checkout: |
+            rust
+            packages/PlatformServices
+            packages/BoundedInflate
+            packages/TelegramRust
+            packages/ChatExportUI/Sources/ChatExport/Templates
+      - name: Build, check private tray sessions and compare Release runs
+        shell: bash
+        run: |
+          seconds=$(( $(date -u -d '2026-12-30 10:26:30 UTC' +%s) - $(date -u +%s) ))
+          test "$seconds" -gt 0
+          timeout -k 15s "$seconds" /usr/bin/python3 -I -B base/.github/tc-223908/verify_tray.py
