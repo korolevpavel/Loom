@@ -44,33 +44,16 @@ jobs:
           test "$(uname -sm)" = "Linux x86_64"
           test "$(id -u)" -ne 0
           inputs="$RUNNER_TEMP/t88-input"
-          mkdir -p "$inputs/reference" "$inputs/current"
+          umask 077
+          mkdir -p "$inputs/reference" "$inputs/current" "$inputs/work"
           git -C reference archive --format=tar HEAD \
-            rust/tools/proof/{preview.py,command_replies.py,preview} \
+            rust/tools/proof/preview/{core_stub,driver,scenario_stub,ui_stub}.swift \
             Sources/LoomTools/Portable/{EditorTheme,DemoReplay,PreviewVariants,PreviewSheetLayout,PreviewStageLayout,PreviewPaneModel,ToolError}.swift \
             Sources/LoomUI/Portable/ElementDiff.swift | tar xf - -C "$inputs/reference"
           git -C current archive --format=tar HEAD rust/tools/proof/{preview.py,command_replies.py} | tar xf - -C "$inputs/current"
           test -z "$(find "$inputs" -name .git -o -type l)"
-          image=docker.io/library/swift:6.2.3-noble@sha256:976e1f9747d050142343d6ca90400cf11e08cef7e204af06a8d23a342831eb60
-          docker pull --platform linux/amd64 "$image" >/dev/null
-          docker run --rm -i --pull=never --platform linux/amd64 --network none --read-only \
-            --cap-drop=ALL --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
-            --mount "type=bind,src=$inputs/reference,dst=/input/reference,readonly" \
-            --mount "type=bind,src=$inputs/current,dst=/input/current,readonly" \
-            --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g,mode=1777 --env HOME=/tmp/user \
-            --entrypoint /bin/bash "$image" -s <<'CHECK'
-          set -euo pipefail
-          test "$(id -u)" -ne 0
-          cd /tmp
-          mkdir -m 700 "$HOME"
-          cp -R /input/reference /input/current .
-          version="$(swiftc --version)"
-          echo "$version"
-          grep -F 'Swift version 6.2.3 ' <<<"$version" >/dev/null
-          grep -F 'x86_64-unknown-linux-gnu' <<<"$version" >/dev/null
           python3 --version
-          swift -e 'print("Double(0X8.8)", Double("0X8.8") as Any)'
-          python3 -B - <<'PY'
+          cat > "$inputs/verify.py" <<'PY'
           import base64
           import collections
           import hashlib
@@ -79,10 +62,9 @@ jobs:
           from pathlib import Path
           import subprocess
           import sys
-          import tempfile
 
-          source = Path("reference/rust/tools/proof/preview.py")
-          generator = Path("current/rust/tools/proof/preview.py")
+          root = Path(__file__).resolve().parent
+          generator = root / "current/rust/tools/proof/preview.py"
           seeds = {
               4622: ("ddf6a932e5f11d023e770f988c9881203daffecef940762b192b475ac1d40d01",
                      "d61b14f1d8859f7addcfdfe4de4a6f627afbaee2aff8fc055be4ba39f4717d5d"),
@@ -96,21 +78,43 @@ jobs:
               return hashlib.sha256(data).hexdigest()
 
 
-          def use_prefix(script, until, action, out, *options):
-              prefix, found, _ = script.read_text().partition(until)
-              if not found or "subprocess.run([\"cargo\"" in prefix and script == source:
-                  raise SystemExit("Unexpected proof entry point")
-              step = script.with_name("independent_preview.py")
-              step.write_text(prefix + "\n" + action + "\n")
-              subprocess.run([sys.executable, "-B", step, out, *options], check=True)
+          def prepare_swift():
+              sources = root / "reference/Sources"
+              portable = sources / "LoomTools/Portable"
+              here = root / "reference/rust/tools/proof/preview"
+              out = root / "work"
+              (out / "ui.swift").write_text((here / "ui_stub.swift").read_text() + (sources / "LoomUI/Portable/ElementDiff.swift").read_text())
+              theme = (portable / "EditorTheme.swift").read_text().split("\n")
+              first = next(i for i, line in enumerate(theme) if line.startswith("public enum LoomPreviewFrameStyle"))
+              last = next(i for i, line in enumerate(theme) if line.startswith("public final class LoomEditorLayoutStore"))
+              replay = (portable / "DemoReplay.swift").read_text().split("\n")
+              start = next(i for i, line in enumerate(replay) if line.startswith("extension Value {"))
+              (out / "slices.swift").write_text("import Foundation\n" + "\n".join(theme[first:last]) + "\nimport LoomCore\n" + "\n".join(replay[start:]) + "\n")
+              (out / "main.swift").write_text((here / "driver.swift").read_text())
 
 
-          def check(seed, folder, executable):
+          def commands_for(seed, folder, path):
+              prefix, found, _ = generator.read_text().partition("if not args.built:")
+              if not found:
+                  raise SystemExit("Unexpected generator entry point")
+              step = generator.with_name("independent_preview.py")
+              step.write_text(prefix + r'(out / "commands.txt").write_bytes(("\n".join(commands()) + "\n").encode())')
+              subprocess.run([sys.executable, "-B", step, folder, "--seed", str(seed), "--cases", "3000"], check=True)
+              file = folder / "commands.txt"
+              data = file.read_bytes()
+              local = str(folder / "sheet.png").encode().hex().encode()
+              if data.count(local) != 1:
+                  raise SystemExit("Expected one sheet path")
+              file.write_bytes(data.replace(local, path))
+
+
+          def check(seed, prepare):
               commands_hash, mac_prefix = seeds[seed]
-              use_prefix(generator, "if not args.built:", r'(out / "commands.txt").write_bytes(("\n".join(commands()) + "\n").encode())',
-                         folder, "--seed", str(seed), "--cases", "3000")
+              folder = root / "work" / str(seed)
               sheet = folder / "sheet.png"
-              path = str(sheet.resolve()).encode().hex().encode()
+              path = f"/proof/{seed}/sheet.png".encode().hex().encode()
+              if prepare:
+                  commands_for(seed, folder, path)
               marker = b"@sheet.png@"
               data = (folder / "commands.txt").read_bytes()
               commands = data.split(b"\n")
@@ -119,7 +123,9 @@ jobs:
               groups = [line.partition(b" ")[0].decode() for line in commands]
               if collections.Counter(groups) != counts or groups[-3000:] != ["SY"] * 3000:
                   raise SystemExit("Unexpected groups or order")
-              swift = subprocess.check_output([executable], input=data)
+              if prepare:
+                  return
+              swift = (folder / "swift.txt").read_bytes()
               raw = sheet.read_bytes()
               replies = swift.split(b"\n")
               if replies.pop() or len(replies) != len(commands) or any(not r.strip() or r in (b"?", b"unknown") for r in replies):
@@ -145,10 +151,46 @@ jobs:
                   print("T88-SY", seed, i // 144, encoded[i:i + 144])
 
 
-          with tempfile.TemporaryDirectory() as work:
-              root = Path(work).resolve()
-              use_prefix(source, '    subprocess.run(["cargo", "build"', "build()", root)
-              for seed in seeds:
-                  check(seed, root / str(seed), root / "swift-preview")
+          prepare = sys.argv[1] == "prepare"
+          if prepare:
+              prepare_swift()
+          for seed in seeds:
+              check(seed, prepare)
           PY
+          python3 -B "$inputs/verify.py" prepare
+          image=docker.io/library/swift:6.2.3-noble@sha256:976e1f9747d050142343d6ca90400cf11e08cef7e204af06a8d23a342831eb60
+          docker pull --platform linux/amd64 "$image" >/dev/null
+          docker run --rm -i --pull=never --platform linux/amd64 --network none --read-only \
+            --cap-drop=ALL --security-opt=no-new-privileges --user "$(id -u):$(id -g)" \
+            --mount "type=bind,src=$inputs/reference,dst=/reference,readonly" \
+            --mount "type=bind,src=$inputs/work,dst=/proof" \
+            --tmpfs /tmp:rw,exec,nosuid,nodev,size=1g,mode=1777 --env HOME=/tmp/user \
+            --entrypoint /bin/bash "$image" -s <<'CHECK'
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          cd /tmp
+          mkdir -m 700 "$HOME" modules
+          version="$(swiftc --version)"
+          echo "$version"
+          grep -F 'Swift version 6.2.3 ' <<<"$version" >/dev/null
+          grep -F 'x86_64-unknown-linux-gnu' <<<"$version" >/dev/null
+          swift -e 'print("Double(0X8.8)", Double("0X8.8") as Any)'
+          here=/reference/rust/tools/proof/preview
+          portable=/reference/Sources/LoomTools/Portable
+          swiftc -parse-as-library -package-name loom -suppress-warnings -module-cache-path /tmp/cache \
+            -emit-module -emit-module-path modules/LoomCore.swiftmodule -module-name LoomCore \
+            -c "$here/core_stub.swift" -o modules/core.o
+          swiftc -parse-as-library -package-name loom -suppress-warnings -module-cache-path /tmp/cache \
+            -emit-module -emit-module-path modules/LoomUI.swiftmodule -module-name LoomUI -I modules \
+            -c /proof/ui.swift -o modules/ui.o
+          swiftc -O -package-name loom -suppress-warnings -module-cache-path /tmp/cache -I modules \
+            /proof/main.swift /proof/slices.swift "$here/scenario_stub.swift" \
+            "$portable/PreviewVariants.swift" "$portable/PreviewSheetLayout.swift" "$portable/PreviewStageLayout.swift" \
+            "$portable/PreviewPaneModel.swift" "$portable/ToolError.swift" modules/core.o modules/ui.o -o swift-preview
+          for seed in 4622 6692; do
+            test ! -e "/proof/$seed/sheet.png"
+            ./swift-preview < "/proof/$seed/commands.txt" > "/proof/$seed/swift.txt"
+            test -s "/proof/$seed/sheet.png"
+          done
           CHECK
+          python3 -B "$inputs/verify.py" report
